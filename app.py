@@ -419,7 +419,7 @@ def dontknow_page():
         with st.container(border=True):
             st.markdown(f"**{s['skill']}**")
             st.write(s.get("why", ""))
-        if st.button("Choose this", key=f"choose_{i}"):
+            if st.button("Choose this", key=f"choose_{i}"):
                 st.session_state.chosen = s["skill"]
                 st.session_state.scroll_to_time = True
                 st.rerun()
