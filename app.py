@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import time
 from datetime import date
 from xml.sax.saxutils import escape
 
@@ -28,6 +29,7 @@ CREDIT_URL = "https://github.com/itsdragonfruitmc/Christmas-tree/commits?author=
 DEFAULT_MODEL = "gemini-3.7-flash"   # can be overridden with GEMINI_MODEL in secrets
 FALLBACK_MODELS = ["gemini-3.6-flash", "gemini-2.5-flash"]
 MAX_DAYS = 30
+TIMEOUT_SECONDS = 180               # stop waiting for Gemini after 3 minutes
 
 COLUMNS = ["Day", "Plan", "Plan description", "Time (min)",
            "Resource", "Link", "Resource description", "Progress"]
@@ -73,15 +75,70 @@ def _model_candidates():
     return list(dict.fromkeys(models))
 
 
-def _generate(prompt: str, grounded: bool) -> str:
+class GeminiError(Exception):
+    """An error with a kind (used by the app) and a friendly message (shown to the user)."""
+
+    def __init__(self, kind: str, message: str, detail: str = ""):
+        super().__init__(message)
+        self.kind, self.message, self.detail = kind, message, detail
+
+
+# Kinds where trying again right now would not help
+FATAL_KINDS = {"timeout", "busy", "model", "quota", "bad_key", "no_key", "network"}
+
+
+def _timeout_error() -> GeminiError:
+    return GeminiError(
+        "timeout",
+        f"⏳ Gemini is too busy right now. The answer took longer than {TIMEOUT_SECONDS // 60} minutes, "
+        "so we stopped waiting. Please try again in a few minutes.")
+
+
+def _classify(exc: Exception) -> GeminiError:
+    """Turn any exception into a GeminiError with a reason the user can understand."""
+    if isinstance(exc, GeminiError):
+        return exc
+    detail = f"{type(exc).__name__}: {exc}"
+    key = _get_api_key()
+    if key:
+        detail = detail.replace(key, "[hidden]")
+    low = detail.lower()
+    code = getattr(exc, "code", None)
+    status = str(getattr(exc, "status", "") or "").upper()
+
+    if "timeout" in type(exc).__name__.lower() or "timed out" in low:
+        err = _timeout_error()
+        err.detail = detail
+        return err
+    if "api key" in low or code in (401, 403) or status in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+        return GeminiError("bad_key", "🔑 Error: the Gemini API key is missing, wrong or not allowed. "
+                           "Check GEMINI_API_KEY in the app's Secrets.", detail)
+    if code == 429 or status == "RESOURCE_EXHAUSTED":
+        return GeminiError("quota", "🚦 Error: too many requests or the free quota is used up. "
+                           "Please wait a minute (or until tomorrow if the daily quota is gone) and try again.", detail)
+    if code == 404 or status == "NOT_FOUND":
+        return GeminiError("model", "🤖 Error: the Gemini model name was not found. "
+                           "Set GEMINI_MODEL in Secrets to a model your key can use.", detail)
+    if code in (500, 502, 503, 504) or status in ("UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED"):
+        return GeminiError("busy", "⏳ Gemini is overloaded or having problems on Google's side right now. "
+                           "Please try again in a few minutes.", detail)
+    if code == 400 or status == "INVALID_ARGUMENT":
+        return GeminiError("bad_request", "⚠️ Error: Gemini could not accept this request. "
+                           "Try shorter or simpler input.", detail)
+    if any(w in low for w in ("connect", "network", "name resolution", "unreachable", "ssl")):
+        return GeminiError("network", "📡 Error: could not connect to Gemini. "
+                           "Check the internet connection and try again.", detail)
+    return GeminiError("other", "⚠️ Something unexpected went wrong while talking to Gemini.", detail)
+
+
+def _generate(prompt: str, grounded: bool, deadline: float) -> str:
     """One Gemini request. grounded=True lets Gemini use Google Search (for real links)."""
     from google import genai
     from google.genai import types
 
     key = _get_api_key()
     if not key:
-        raise RuntimeError("GEMINI_API_KEY is missing. Add it to Streamlit secrets.")
-    client = genai.Client(api_key=key)
+        raise GeminiError("no_key", "🔑 Error: GEMINI_API_KEY is missing. Add it to the app's Secrets.")
 
     if grounded:
         config = types.GenerateContentConfig(
@@ -91,13 +148,25 @@ def _generate(prompt: str, grounded: bool) -> str:
 
     last_err = None
     for model in _model_candidates():
+        remaining = deadline - time.time()
+        if remaining <= 1:
+            raise _timeout_error()
         try:
+            client = genai.Client(
+                api_key=key,
+                http_options=types.HttpOptions(timeout=int(remaining * 1000)))   # milliseconds
             resp = client.models.generate_content(model=model, contents=prompt, config=config)
-            if resp.text:
-                return resp.text
-        except Exception as e:  # try the next model
-            last_err = e
-    raise RuntimeError(f"Gemini request failed: {last_err}")
+        except Exception as e:
+            err = _classify(e)
+            if err.kind in ("model", "busy"):     # try the next model
+                last_err = err
+                continue
+            raise err
+        if not resp.text:
+            raise GeminiError("empty", "⚠️ Gemini sent back an empty answer (it may have been blocked "
+                              "by a safety filter). Try rewording your input.")
+        return resp.text
+    raise last_err or GeminiError("other", "⚠️ No Gemini model could be used.")
 
 
 def _extract_json(text: str) -> dict:
@@ -108,16 +177,21 @@ def _extract_json(text: str) -> dict:
     return json.loads(text[start:end + 1])
 
 
-def _ask_json(prompt: str, validate, try_grounded: bool) -> dict:
+def _ask_json(prompt: str, validate, try_grounded: bool, deadline: float) -> dict:
     last_err = None
     for grounded in ([True, False] if try_grounded else [False]):
         try:
-            data = _extract_json(_generate(prompt, grounded))
+            data = _extract_json(_generate(prompt, grounded, deadline))
             validate(data)
             return data
-        except Exception as e:
+        except GeminiError as e:
+            if e.kind in FATAL_KINDS:
+                raise
             last_err = e
-    raise RuntimeError(f"Could not get a valid answer from Gemini: {last_err}")
+        except (ValueError, KeyError, TypeError, AssertionError) as e:   # bad / incomplete JSON
+            last_err = GeminiError("format", "⚠️ Error: Gemini answered in a format the app could not read. "
+                                   "Please press the button again.", f"{type(e).__name__}: {e}")
+    raise last_err
 
 
 # ------------------------------------------------------------------ prompts --
@@ -172,13 +246,13 @@ Respond with ONLY raw JSON (no markdown, no commentary) in this exact shape:
 
 
 # ---------------------------------------------------------------- pipelines --
-def get_suggestions(answers: dict, language: str) -> list:
+def get_suggestions(answers: dict, language: str, deadline: float) -> list:
     def validate(d):
         s = d["suggestions"]
         assert isinstance(s, list) and len(s) >= 1
         assert all("skill" in x for x in s)
 
-    data = _ask_json(suggest_prompt(answers, language), validate, try_grounded=False)
+    data = _ask_json(suggest_prompt(answers, language), validate, try_grounded=False, deadline=deadline)
     return data["suggestions"][:5]
 
 
@@ -202,12 +276,12 @@ def build_plan_df(data: dict) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=COLUMNS)
 
 
-def get_plan(skill: str, minutes: int, context: str, language: str):
+def get_plan(skill: str, minutes: int, context: str, language: str, deadline: float):
     def validate(d):
         assert isinstance(d["days"], list) and len(d["days"]) >= 1
         assert all("plan" in x for x in d["days"])
 
-    data = _ask_json(plan_prompt(skill, minutes, context, language), validate, try_grounded=True)
+    data = _ask_json(plan_prompt(skill, minutes, context, language), validate, try_grounded=True, deadline=deadline)
     df = build_plan_df(data)
     return df, data.get("skill") or skill
 
@@ -304,6 +378,7 @@ def init_state():
         "page": "home", "job": None, "error": None,
         "answers": {}, "suggestions": None, "chosen": None,
         "plan_df": None, "plan_skill": None, "plan_minutes": None,
+        "scroll_to_time": False, "scroll_count": 0,
     }
     for k, v in defaults.items():
         st.session_state.setdefault(k, v)
@@ -330,8 +405,17 @@ def start_job(job: dict):
 
 
 def show_error():
-    if st.session_state.get("error"):
-        st.error(st.session_state.error)
+    err = st.session_state.get("error")
+    if not err:
+        return
+    if isinstance(err, str):
+        st.error(err)
+        return
+    box = st.warning if err["kind"] in ("timeout", "busy") else st.error
+    box(err["message"])
+    if err.get("detail"):
+        with st.expander("Technical details"):
+            st.code(err["detail"])
 
 
 # -------------------------------------------------------------------- pages --
@@ -422,6 +506,7 @@ def dontknow_page():
             if st.button("Choose this", key=f"choose_{i}"):
                 st.session_state.chosen = s["skill"]
                 st.session_state.scroll_to_time = True
+                st.session_state.scroll_count += 1      # new number every click, so it scrolls every time
                 st.rerun()
 
     chosen = st.session_state.chosen
@@ -430,12 +515,13 @@ def dontknow_page():
         st.success(f"You chose: **{chosen}**")
         if st.session_state.get("scroll_to_time"):
             components.html(
-                """
+                f"""
                 <script>
-                setTimeout(function () {
+                // click number {st.session_state.scroll_count}
+                setTimeout(function () {{
                     var el = window.parent.document.getElementById("time-section");
-                    if (el) { el.scrollIntoView({behavior: "smooth", block: "start"}); }
-                }, 300);
+                    if (el) {{ el.scrollIntoView({{behavior: "smooth", block: "start"}}); }}
+                }}, 300);
                 </script>
                 """,
                 height=0,
@@ -464,6 +550,20 @@ def waiting_page():
     if not job:
         go("home")
         return
+    st.markdown('<div id="waiting-section"></div>', unsafe_allow_html=True)
+    components.html(
+        """
+        <script>
+        function goToWaiting() {
+            var el = window.parent.document.getElementById("waiting-section");
+            if (el) { el.scrollIntoView({behavior: "smooth", block: "start"}); }
+        }
+        setTimeout(goToWaiting, 150);
+        setTimeout(goToWaiting, 700);   // once more after the image has loaded
+        </script>
+        """,
+        height=0,
+    )
     st.title("✨ Working on it...")
     if os.path.exists(GIF_PATH):
         st.image(GIF_PATH, caption="Building your learning plan...", width=400)
@@ -472,19 +572,22 @@ def waiting_page():
         st.info("Building your learning plan...")
 
     language = st.session_state.get("language", "English")
+    deadline = time.time() + TIMEOUT_SECONDS          # give up after 3 minutes
     try:
         if job["kind"] == "suggest":
-            st.session_state.suggestions = get_suggestions(st.session_state.answers, language)
+            st.session_state.suggestions = get_suggestions(st.session_state.answers, language, deadline)
             st.session_state.chosen = None
         else:
-            df, skill = get_plan(job["skill"], job["minutes"], job["context"], language)
+            df, skill = get_plan(job["skill"], job["minutes"], job["context"], language, deadline)
             st.session_state.plan_df = df
             st.session_state.plan_skill = skill
             st.session_state.plan_minutes = job["minutes"]
-        go(job["next"])
+        target = job["next"]
     except Exception as e:
-        st.session_state.error = f"Something went wrong. Please try again. ({e})"
-        go(job["back"])
+        err = _classify(e)
+        st.session_state.error = {"kind": err.kind, "message": err.message, "detail": err.detail}
+        target = job["back"]
+    go(target)
 
 
 def output_page():
