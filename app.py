@@ -18,6 +18,7 @@ from xml.sax.saxutils import escape
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 # ------------------------------------------------------------------ config --
 AUTHOR = "ภัสธารีย์ ศักดิ์ศิรินุกูล"            # <-- put your name here
@@ -418,13 +419,28 @@ def dontknow_page():
         with st.container(border=True):
             st.markdown(f"**{s['skill']}**")
             st.write(s.get("why", ""))
-            if st.button("Choose this", key=f"choose_{i}"):
+        if st.button("Choose this", key=f"choose_{i}"):
                 st.session_state.chosen = s["skill"]
+                st.session_state.scroll_to_time = True
                 st.rerun()
 
     chosen = st.session_state.chosen
     if chosen:
+        st.markdown('<div id="time-section"></div>', unsafe_allow_html=True)
         st.success(f"You chose: **{chosen}**")
+        if st.session_state.get("scroll_to_time"):
+            components.html(
+                """
+                <script>
+                setTimeout(function () {
+                    var el = window.parent.document.getElementById("time-section");
+                    if (el) { el.scrollIntoView({behavior: "smooth", block: "start"}); }
+                }, 300);
+                </script>
+                """,
+                height=0,
+            )
+            st.session_state.scroll_to_time = False
         with st.form("time_form"):
             minutes = time_input("dont_minutes")
             submitted = st.form_submit_button("Create my plan", type="primary")
