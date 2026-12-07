@@ -20,7 +20,7 @@ import pandas as pd
 import streamlit as st
 
 # ------------------------------------------------------------------ config --
-AUTHOR = "ภัสธารีย์ ศักดิ์ศิรินุกูล 6941056222"            # <-- put your name here
+AUTHOR = "ภัสธารีย์ ศักดิ์ศิรินุกูล"            # <-- put your name here
 APP_TITLE = "Learning Path Planner"
 GIF_PATH = "tree.gif"
 CREDIT_URL = "https://github.com/itsdragonfruitmc/Christmas-tree/commits?author=itsdragonfruitmc"
